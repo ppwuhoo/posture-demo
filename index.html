@@ -65,11 +65,13 @@ const ACT = [["静止","#8fa6c0"],["步行","#3ad0b4"],["上楼","#5ea2ff"],["�
 // leg swing, leg offset, knee bend, arm swing, elbow bend, lean (degrees), steps per second
 const MOTION = [[0,0,0,0,6,0,0],[25,0,42,24,18,3,1.8],[27,24,62,20,35,9,1.6],[17,11,45,16,30,-2,1.8],[42,8,92,46,92,12,2.7]];
 const SERVICE = "0000ffe0-0000-1000-8000-00805f9b34fb", UART = "0000ffe1-0000-1000-8000-00805f9b34fb", FRESH_MS = 1500, SPAN_MS = 60000;
+const SILENCE_MS = 4000;          // the board sends something every second even when paused
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 let device = null, uart = null, wanted = false, busy = false, paused = false;
 let shown = null, since = 0, lastPred = -1e9, lastByte = -1e9, connectedAt = 0, lastAsk = 0;
+let lastText = -1e9, lastCompact = -1e9, lastInfo = -1e9;    // when each kind of line last came
 let text = "", marks = [], phase = 0, lastFrame = performance.now();
 
 const rows = ACT.map(([name, colour]) => {
@@ -127,8 +129,8 @@ function showPred(r) {
 }
 function setLink(state, label) { $("link").className = state; $("link").textContent = label; }
 function buttons() {
-  $("main").textContent = busy ? "取消连接" : uart ? "断开设备" : "连接设备";
-  $("main").className = uart || busy ? "" : "primary";
+  $("main").textContent = wanted && !uart ? "取消连接" : uart ? "断开设备" : "连接设备";
+  $("main").className = wanted ? "" : "primary";
   $("pause").disabled = !uart;
   $("pause").textContent = paused ? "继续采集" : "暂停采集";
 }
@@ -140,39 +142,45 @@ function onData(event) {
   const lines = text.split("\n");
   text = lines.pop().slice(-400);
   for (const line of lines) {
+    if (line.startsWith("DATA,")) lastText = lastByte;
+    else if (line.startsWith("INFO,")) lastInfo = lastByte;
+    else if (/^K[A-Za-z0-9+/=]{40}/.test(line)) lastCompact = lastByte;
     const at = line.indexOf("PRED,");
     const r = at < 0 ? null : parsePred(line.slice(at).trim());
     if (r && !paused) showPred(r);
   }
 }
+const within = (promise, ms) => Promise.race([promise, sleep(ms).then(() => { throw new Error("蓝牙超过时间没有响应"); })]);
 let queue = Promise.resolve();
 function send(ch) {               // one write at a time
   const target = uart, bytes = new Uint8Array([ch.charCodeAt(0)]);
-  const job = queue.then(() => target.writeValueWithResponse ? target.writeValueWithResponse(bytes) : target.writeValue(bytes));
+  const job = queue.then(() => within(target.writeValueWithResponse ? target.writeValueWithResponse(bytes) : target.writeValue(bytes), 3000));
   queue = job.catch(() => {});
   return job;
 }
 
 async function open() {
-  const server = await device.gatt.connect();
-  const service = await server.getPrimaryService(SERVICE);
-  const c = await service.getCharacteristic(UART);
+  const server = await within(device.gatt.connect(), 12000);
+  const service = await within(server.getPrimaryService(SERVICE), 6000);
+  const c = await within(service.getCharacteristic(UART), 6000);
   c.removeEventListener("characteristicvaluechanged", onData);
   c.addEventListener("characteristicvaluechanged", onData);
-  await c.startNotifications();
+  await within(c.startNotifications(), 6000);
   if (!wanted) { device.gatt.disconnect(); return; }
-  uart = c; text = ""; paused = false;
-  connectedAt = lastAsk = performance.now(); lastPred = -1e9;
+  uart = c; text = ""; paused = false; queue = Promise.resolve();
+  connectedAt = lastAsk = lastByte = performance.now();
+  lastPred = lastText = lastCompact = lastInfo = -1e9;
   setLink("wait", "已连接");
   showState("正在准备", "等待开发板的识别结果");
-  await send("s"); await send("k");
 }
 async function keepOpen(tries) {  // connect, or come back after a lost link
+  if (busy) return;
   busy = true; buttons();
   let error = null;
   for (let i = 0; wanted && !uart && i < tries; i++) {
     setLink("wait", i ? `重新连接 ${i + 1}` : "连接中");
-    try { await open(); } catch (e) { error = e; uart = null; if (device.gatt.connected) device.gatt.disconnect(); await sleep(1000); }
+    try { await open(); }
+    catch (e) { error = e; uart = null; try { device.gatt.disconnect(); } catch (x) {} await sleep(1500); }
   }
   busy = false;
   if (wanted && !uart) {
@@ -182,10 +190,18 @@ async function keepOpen(tries) {  // connect, or come back after a lost link
   }
   buttons();
 }
+async function relink() {         // linked but silent: the Bluetooth module has stalled
+  uart = null;
+  showState("正在恢复连接", "蓝牙模块暂时没有响应，会自动重新连接");
+  setLink("wait", "重新连接"); buttons();
+  try { device.gatt.disconnect(); } catch (e) {}
+  await sleep(1000);
+  if (wanted) keepOpen(20);
+}
 function onLost() {
   if (!uart) return;              // still opening: keepOpen() deals with it
   uart = null;
-  if (wanted) { showState("信号中断", "正在自动重新连接"); keepOpen(8); } else buttons();
+  if (wanted) { showState("信号中断", "正在自动重新连接"); keepOpen(20); } else buttons();
 }
 async function connect(all) {
   if (!navigator.bluetooth) {
@@ -206,7 +222,7 @@ async function connect(all) {
   wanted = true; $("all").hidden = true;
   showState("正在连接", "请稍等");
   try { navigator.wakeLock && navigator.wakeLock.request("screen").catch(() => {}); } catch (e) {}
-  keepOpen(3);
+  keepOpen(4);
 }
 $("main").onclick = () => {
   if (!wanted) { connect(false); return; }
@@ -219,20 +235,24 @@ $("pause").onclick = async () => {
   if (!uart) return;
   const next = !paused;
   try { await send(next ? "p" : "s"); } catch (e) { $("proof").textContent = "命令没有发送成功，请再点一次"; return; }
-  paused = next; connectedAt = lastAsk = performance.now();
+  paused = next; lastAsk = performance.now();
   if (paused) { setLink("wait", "已暂停"); $("caption").textContent = "已暂停采集 · 暂停前的结果"; if (shown !== null) mark(null); }
   else showState("正在准备", "等待开发板的识别结果");
   buttons();
 };
 setInterval(() => {               // connection watch
-  if (!uart || paused) return;
+  if (!uart) return;
   const now = performance.now();
+  if (now - lastByte > SILENCE_MS) { relink(); return; }
+  if (paused) return;
   if (now - lastPred < FRESH_MS) { setLink("on", "实时接收"); return; }
-  if (shown !== null) { showState("信号中断", "正在等待数据恢复"); connectedAt = now; }
+  if (shown !== null) showState("信号中断", "正在等待数据恢复");
   setLink("wait", "等待数据");
-  if (now - connectedAt > 6000) $("detail").textContent = now - lastByte < 1000
-    ? "已收到传感器数据，等待识别结果" : "暂时没有数据，刚连接时可能要等约 30 秒";
-  if (now - lastAsk > 5000) { lastAsk = now; send("k").catch(() => {}); }   // the board starts in text format after a reset
+  if (now - lastCompact < 1000) $("detail").textContent = "已收到传感器数据，正在积累约 3 秒的动作";
+  // Write only what is needed: text format -> ask for results; only INFO -> the board is paused.
+  if (now - connectedAt < 1500 || now - lastAsk < 3000) return;
+  const ask = now - lastText < 1000 ? "k" : now - lastInfo < 1500 && now - lastCompact > 1500 ? "s" : "";
+  if (ask) { lastAsk = now; send(ask).catch(() => {}); }
 }, 300);
 
 function fit(canvas) {
