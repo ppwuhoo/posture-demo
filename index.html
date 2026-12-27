@@ -19,13 +19,13 @@ h1{font-size:18px}
 #link.on::before{color:#3ad0b4}
 #link.wait::before{color:#ffb066}
 .card{background:#151f2e;border-radius:14px;padding:12px 16px}
-#hero{flex:1 1 auto;min-height:290px;display:flex;flex-direction:column;align-items:center;text-align:center}
+#hero{flex:1 1 auto;min-height:236px;display:flex;flex-direction:column;align-items:center;text-align:center}
 #caption{font-size:15px;color:#a9bacf}
-#figure{flex:1 1 0;min-height:130px;width:100%}
-#name{font-size:72px;font-weight:700;line-height:1.15;color:#6f839c}
+#figure{flex:1 1 0;min-height:90px;width:100%}
+#name{font-size:64px;font-weight:700;line-height:1.15;color:#6f839c}
 #name.text{font-size:30px;line-height:1.5}
 #detail{font-size:16px;color:#c5d2e3;min-height:23px;line-height:1.45}
-.row{display:flex;align-items:center;gap:10px;height:29px;font-size:16px;color:#96a8bf}
+.row{display:flex;align-items:center;gap:10px;height:26px;font-size:16px;color:#96a8bf}
 .row.on{color:#f3f7ff;font-weight:700}
 .row span:first-child{width:36px}
 .row span:last-child{width:46px;text-align:right}
@@ -39,6 +39,8 @@ footer{display:flex;gap:10px}
 button{flex:1;height:50px;border:0;border-radius:12px;font-family:inherit;font-size:17px;font-weight:600;background:#24344a;color:#e3ecf8}
 button.primary{flex:2;background:#2fc3a6;color:#08201b}
 button:disabled{opacity:.4}
+#all{flex:none;height:44px}
+#all[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -53,6 +55,7 @@ button:disabled{opacity:.4}
 <section class="card"><canvas id="time"></canvas>
   <div class="axis"><span>60 秒前</span><span>最近一分钟</span><span>现在</span></div></section>
 <div id="proof"></div>
+<button id="all" hidden>显示全部设备</button>
 <footer><button id="main" class="primary">连接设备</button><button id="pause" disabled>暂停采集</button></footer>
 <script>
 "use strict";
@@ -61,7 +64,7 @@ button:disabled{opacity:.4}
 const ACT = [["静止","#8fa6c0"],["步行","#3ad0b4"],["上楼","#5ea2ff"],["下楼","#b38cff"],["跑步","#ffb066"]];
 // leg swing, leg offset, knee bend, arm swing, elbow bend, lean (degrees), steps per second
 const MOTION = [[0,0,0,0,6,0,0],[25,0,42,24,18,3,1.8],[27,24,62,20,35,9,1.6],[17,11,45,16,30,-2,1.8],[42,8,92,46,92,12,2.7]];
-const SERVICE = 0xffe0, UART = 0xffe1, FRESH_MS = 1500, SPAN_MS = 60000;
+const SERVICE = "0000ffe0-0000-1000-8000-00805f9b34fb", UART = "0000ffe1-0000-1000-8000-00805f9b34fb", FRESH_MS = 1500, SPAN_MS = 60000;
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -175,7 +178,7 @@ async function keepOpen(tries) {  // connect, or come back after a lost link
   if (wanted && !uart) {
     wanted = false; setLink("", "未连接");
     showState("连接失败", "请确认盒子已通电，电脑和其他 App 已断开，再点“连接设备”");
-    console.warn(error);
+    $("proof").textContent = `原因：${error && (error.name || "")} ${error && error.message || error}`.slice(0, 120);
   }
   buttons();
 }
@@ -184,31 +187,34 @@ function onLost() {
   uart = null;
   if (wanted) { showState("信号中断", "正在自动重新连接"); keepOpen(8); } else buttons();
 }
-async function connect() {
+async function connect(all) {
   if (!navigator.bluetooth) {
     showState("这个浏览器不能连接蓝牙", "iPhone 请用 Bluefy 打开本页，安卓请用 Chrome");
     return;
   }
   try {
     const picked = await navigator.bluetooth.requestDevice(
-      {filters: [{namePrefix: "HC-05"}, {services: [SERVICE]}], optionalServices: [SERVICE]});
+      all ? {acceptAllDevices: true, optionalServices: [SERVICE]}
+          : {filters: [{namePrefix: "HC-05"}, {services: [SERVICE]}], optionalServices: [SERVICE]});
     if (device !== picked) { device = picked; device.addEventListener("gattserverdisconnected", onLost); }
   } catch (e) {
-    showState("没有选择设备", "点“连接设备”，在列表里选 HC-05");
-    console.warn(e);
+    showState("没有选择设备", all ? "列表里没有 HC-05，请检查盒子是否通电、是否被别的 App 连着" : "列表是空的就点“显示全部设备”再找一次");
+    $("proof").textContent = `原因：${e && (e.name || "")} ${e && e.message || e}`.slice(0, 120);
+    $("all").hidden = false;
     return;
   }
-  wanted = true;
+  wanted = true; $("all").hidden = true;
   showState("正在连接", "请稍等");
   try { navigator.wakeLock && navigator.wakeLock.request("screen").catch(() => {}); } catch (e) {}
   keepOpen(3);
 }
 $("main").onclick = () => {
-  if (!wanted) { connect(); return; }
+  if (!wanted) { connect(false); return; }
   wanted = false; uart = null; paused = false;
   if (device && device.gatt.connected) device.gatt.disconnect();
   setLink("", "未连接"); showState("已断开", "点“连接设备”重新开始"); buttons();
 };
+$("all").onclick = () => { if (!wanted) connect(true); };
 $("pause").onclick = async () => {
   if (!uart) return;
   const next = !paused;
