@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>人体姿态识别 · 手机演示</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:#0d1420;color:#f3f7ff;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+  display:flex;flex-direction:column;gap:10px;min-height:100%;
+  padding:calc(env(safe-area-inset-top) + 12px) 14px calc(env(safe-area-inset-bottom) + 12px);
+  -webkit-user-select:none;user-select:none}
+header{display:flex;justify-content:space-between;align-items:center;gap:10px}
+h1{font-size:18px}
+#link{font-size:14px;color:#96a8bf;white-space:nowrap}
+#link::before{content:"●";margin-right:5px;color:#6f839c}
+#link.on::before{color:#3ad0b4}
+#link.wait::before{color:#ffb066}
+.card{background:#151f2e;border-radius:14px;padding:12px 16px}
+#hero{flex:1 1 auto;min-height:290px;display:flex;flex-direction:column;align-items:center;text-align:center}
+#caption{font-size:15px;color:#a9bacf}
+#figure{flex:1 1 0;min-height:130px;width:100%}
+#name{font-size:72px;font-weight:700;line-height:1.15;color:#6f839c}
+#name.text{font-size:30px;line-height:1.5}
+#detail{font-size:16px;color:#c5d2e3;min-height:23px;line-height:1.45}
+.row{display:flex;align-items:center;gap:10px;height:29px;font-size:16px;color:#96a8bf}
+.row.on{color:#f3f7ff;font-weight:700}
+.row span:first-child{width:36px}
+.row span:last-child{width:46px;text-align:right}
+.track{flex:1;height:11px;border-radius:6px;background:#0d1725;overflow:hidden}
+.fill{height:100%;width:0;border-radius:6px;opacity:.47}
+.row.on .fill{opacity:1}
+#time{width:100%;height:30px;display:block}
+.axis{display:flex;justify-content:space-between;font-size:12px;color:#7f92aa;margin-top:4px}
+#proof{font-size:13px;color:#96a8bf;text-align:center;min-height:18px}
+footer{display:flex;gap:10px}
+button{flex:1;height:50px;border:0;border-radius:12px;font-family:inherit;font-size:17px;font-weight:600;background:#24344a;color:#e3ecf8}
+button.primary{flex:2;background:#2fc3a6;color:#08201b}
+button:disabled{opacity:.4}
+</style>
+</head>
+<body>
+<header><h1>人体姿态识别系统</h1><div id="link">未连接</div></header>
+<section class="card" id="hero">
+  <div id="caption">设备状态</div>
+  <canvas id="figure"></canvas>
+  <div id="name" class="text">等待连接</div>
+  <div id="detail">打开盒子电源并戴好，再点“连接设备”</div>
+</section>
+<section class="card" id="bars"></section>
+<section class="card"><canvas id="time"></canvas>
+  <div class="axis"><span>60 秒前</span><span>最近一分钟</span><span>现在</span></div></section>
+<div id="proof"></div>
+<footer><button id="main" class="primary">连接设备</button><button id="pause" disabled>暂停采集</button></footer>
+<script>
+"use strict";
+// Shows the activity recognised by the STM32 itself. This page contains no
+// recognition code: it only displays the board's PRED lines (activity_recognizer.h).
+const ACT = [["静止","#8fa6c0"],["步行","#3ad0b4"],["上楼","#5ea2ff"],["下楼","#b38cff"],["跑步","#ffb066"]];
+// leg swing, leg offset, knee bend, arm swing, elbow bend, lean (degrees), steps per second
+const MOTION = [[0,0,0,0,6,0,0],[25,0,42,24,18,3,1.8],[27,24,62,20,35,9,1.6],[17,11,45,16,30,-2,1.8],[42,8,92,46,92,12,2.7]];
+const SERVICE = 0xffe0, UART = 0xffe1, FRESH_MS = 1500, SPAN_MS = 60000;
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+let device = null, uart = null, wanted = false, busy = false, paused = false;
+let shown = null, since = 0, lastPred = -1e9, lastByte = -1e9, connectedAt = 0, lastAsk = 0;
+let text = "", marks = [], phase = 0, lastFrame = performance.now();
+
+const rows = ACT.map(([name, colour]) => {
+  const row = document.createElement("div");
+  row.className = "row";
+  row.innerHTML = `<span>${name}</span><div class="track"><div class="fill" style="background:${colour}"></div></div><span>–</span>`;
+  $("bars").append(row);
+  return row;
+});
+
+function crc16(s) {               // CRC-16/CCITT-FALSE, as on the board
+  let c = 0xffff;
+  for (let i = 0; i < s.length; i++) {
+    c ^= s.charCodeAt(i) << 8;
+    for (let k = 0; k < 8; k++) c = (c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1) & 0xffff;
+  }
+  return c;
+}
+function parsePred(line) {        // null for a damaged or different line
+  const cut = line.lastIndexOf(","), body = line.slice(0, cut), crc = line.slice(cut + 1);
+  if (!body.startsWith("PRED,") || !/^[0-9A-F]{4}$/.test(crc) || parseInt(crc, 16) !== crc16(body)) return null;
+  const f = body.split(",");
+  if (f.length !== 10) return null;
+  const n = f.slice(1, 9).map(Number);
+  if (n.some(v => !Number.isInteger(v)) || n[1] >= ACT.length) return null;
+  return {seq: n[0], shown: n[1], p: n.slice(2, 7).map(v => v / 1000), us: n[7], model: f[9]};
+}
+
+function mark(a) {
+  if (!marks.length || marks[marks.length - 1][1] !== a) marks.push([performance.now(), a]);
+  while (marks.length > 1 && marks[1][0] < performance.now() - SPAN_MS) marks.shift();
+}
+function showState(head, detail) {
+  if (shown !== null) mark(null);
+  shown = null;
+  $("caption").textContent = "设备状态";
+  $("name").className = "text"; $("name").style.color = ""; $("name").textContent = head;
+  $("detail").textContent = detail;
+  $("proof").textContent = "";
+  for (const r of rows) { r.className = "row"; r.querySelector(".fill").style.width = "0"; r.lastChild.textContent = "–"; }
+}
+function showPred(r) {
+  lastPred = performance.now();
+  if (r.shown !== shown) { shown = r.shown; since = lastPred; mark(shown); }
+  const [name, colour] = ACT[shown];
+  $("caption").textContent = "当前姿态 · 由 STM32 开发板计算";
+  $("name").className = ""; $("name").textContent = name; $("name").style.color = colour;
+  $("detail").textContent = `置信度 ${Math.round(100 * r.p[shown])}%　已持续 ${Math.floor((lastPred - since) / 1000)} 秒`;
+  $("proof").textContent = `开发板计算用时 ${(r.us / 1000).toFixed(1)} 毫秒　模型编号 ${r.model}`;
+  rows.forEach((row, i) => {
+    row.className = i === shown ? "row on" : "row";
+    row.querySelector(".fill").style.width = 100 * r.p[i] + "%";
+    row.lastChild.textContent = Math.round(100 * r.p[i]) + "%";
+  });
+}
+function setLink(state, label) { $("link").className = state; $("link").textContent = label; }
+function buttons() {
+  $("main").textContent = busy ? "取消连接" : uart ? "断开设备" : "连接设备";
+  $("main").className = uart || busy ? "" : "primary";
+  $("pause").disabled = !uart;
+  $("pause").textContent = paused ? "继续采集" : "暂停采集";
+}
+
+function onData(event) {
+  const v = event.target.value;
+  lastByte = performance.now();
+  text += String.fromCharCode(...new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+  const lines = text.split("\n");
+  text = lines.pop().slice(-400);
+  for (const line of lines) {
+    const at = line.indexOf("PRED,");
+    const r = at < 0 ? null : parsePred(line.slice(at).trim());
+    if (r && !paused) showPred(r);
+  }
+}
+let queue = Promise.resolve();
+function send(ch) {               // one write at a time
+  const target = uart, bytes = new Uint8Array([ch.charCodeAt(0)]);
+  const job = queue.then(() => target.writeValueWithResponse ? target.writeValueWithResponse(bytes) : target.writeValue(bytes));
+  queue = job.catch(() => {});
+  return job;
+}
+
+async function open() {
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(SERVICE);
+  const c = await service.getCharacteristic(UART);
+  c.removeEventListener("characteristicvaluechanged", onData);
+  c.addEventListener("characteristicvaluechanged", onData);
+  await c.startNotifications();
+  if (!wanted) { device.gatt.disconnect(); return; }
+  uart = c; text = ""; paused = false;
+  connectedAt = lastAsk = performance.now(); lastPred = -1e9;
+  setLink("wait", "已连接");
+  showState("正在准备", "等待开发板的识别结果");
+  await send("s"); await send("k");
+}
+async function keepOpen(tries) {  // connect, or come back after a lost link
+  busy = true; buttons();
+  let error = null;
+  for (let i = 0; wanted && !uart && i < tries; i++) {
+    setLink("wait", i ? `重新连接 ${i + 1}` : "连接中");
+    try { await open(); } catch (e) { error = e; uart = null; if (device.gatt.connected) device.gatt.disconnect(); await sleep(1000); }
+  }
+  busy = false;
+  if (wanted && !uart) {
+    wanted = false; setLink("", "未连接");
+    showState("连接失败", "请确认盒子已通电，电脑和其他 App 已断开，再点“连接设备”");
+    console.warn(error);
+  }
+  buttons();
+}
+function onLost() {
+  if (!uart) return;              // still opening: keepOpen() deals with it
+  uart = null;
+  if (wanted) { showState("信号中断", "正在自动重新连接"); keepOpen(8); } else buttons();
+}
+async function connect() {
+  if (!navigator.bluetooth) {
+    showState("这个浏览器不能连接蓝牙", "iPhone 请用 Bluefy 打开本页，安卓请用 Chrome");
+    return;
+  }
+  try {
+    const picked = await navigator.bluetooth.requestDevice(
+      {filters: [{namePrefix: "HC-05"}, {services: [SERVICE]}], optionalServices: [SERVICE]});
+    if (device !== picked) { device = picked; device.addEventListener("gattserverdisconnected", onLost); }
+  } catch (e) {
+    showState("没有选择设备", "点“连接设备”，在列表里选 HC-05");
+    console.warn(e);
+    return;
+  }
+  wanted = true;
+  showState("正在连接", "请稍等");
+  try { navigator.wakeLock && navigator.wakeLock.request("screen").catch(() => {}); } catch (e) {}
+  keepOpen(3);
+}
+$("main").onclick = () => {
+  if (!wanted) { connect(); return; }
+  wanted = false; uart = null; paused = false;
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  setLink("", "未连接"); showState("已断开", "点“连接设备”重新开始"); buttons();
+};
+$("pause").onclick = async () => {
+  if (!uart) return;
+  const next = !paused;
+  try { await send(next ? "p" : "s"); } catch (e) { $("proof").textContent = "命令没有发送成功，请再点一次"; return; }
+  paused = next; connectedAt = lastAsk = performance.now();
+  if (paused) { setLink("wait", "已暂停"); $("caption").textContent = "已暂停采集 · 暂停前的结果"; if (shown !== null) mark(null); }
+  else showState("正在准备", "等待开发板的识别结果");
+  buttons();
+};
+setInterval(() => {               // connection watch
+  if (!uart || paused) return;
+  const now = performance.now();
+  if (now - lastPred < FRESH_MS) { setLink("on", "实时接收"); return; }
+  if (shown !== null) { showState("信号中断", "正在等待数据恢复"); connectedAt = now; }
+  setLink("wait", "等待数据");
+  if (now - connectedAt > 6000) $("detail").textContent = now - lastByte < 1000
+    ? "已收到传感器数据，等待识别结果" : "暂时没有数据，刚连接时可能要等约 30 秒";
+  if (now - lastAsk > 5000) { lastAsk = now; send("k").catch(() => {}); }   // the board starts in text format after a reset
+}, 300);
+
+function fit(canvas) {
+  const k = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * k) || canvas.height !== Math.round(h * k)) { canvas.width = Math.round(w * k); canvas.height = Math.round(h * k); }
+  const c = canvas.getContext("2d");
+  c.setTransform(k, 0, 0, k, 0, 0); c.clearRect(0, 0, w, h);
+  return [c, w, h];
+}
+const rad = d => d * Math.PI / 180;
+const step = ([x, y], deg, len) => [x + len * Math.sin(rad(deg)), y + len * Math.cos(rad(deg))];
+function drawFigure() {
+  const [c, w, h] = fit($("figure")), a = shown === null ? 0 : shown;
+  const [swing, offset, knee, arm, elbow, lean] = MOTION[a], colour = shown === null ? "#3a4a60" : ACT[a][1];
+  const size = Math.min(w / 1.05, h / 1.12);
+  c.translate(w / 2, h * 0.93); c.scale(size, size);
+  c.lineCap = c.lineJoin = "round";
+  const line = (width, ...pts) => { c.lineWidth = width; c.beginPath(); pts.forEach((p, i) => i ? c.lineTo(...p) : c.moveTo(...p)); c.stroke(); };
+  c.save(); c.strokeStyle = colour; c.globalAlpha = 0.35;
+  if (a === 2 || a === 3) {
+    const run = 0.19, rise = a === 2 ? -0.11 : 0.11, slide = (phase / Math.PI) % 1, pts = [];
+    for (let i = -3; i < 5; i++) { const x = (i - slide) * run, y = 0.02 + (i - slide) * rise; pts.push([x, y], [x + run, y]); }
+    c.beginPath(); c.rect(-0.47, -0.6, 0.94, 1.2); c.clip(); line(0.012, ...pts);
+  } else line(0.012, [-0.45, 0.02], [0.45, 0.02]);
+  c.restore();
+  const phases = [phase, phase + Math.PI], thigh = 0.235, shin = 0.235, torso = 0.30;
+  const leg = p => { const hip = offset + swing * Math.sin(p); return [hip, hip - (swing ? 4 + knee * Math.max(0, Math.cos(p)) : 0)]; };
+  let low = 0;
+  for (const p of phases) { const [u, v] = leg(p); low = Math.max(low, thigh * Math.cos(rad(u)) + shin * Math.cos(rad(v))); }
+  const hip = [0, -low - 0.02], neck = step(hip, 180 - lean, torso), shoulder = step(hip, 180 - lean, torso * 0.92);
+  for (const i of [1, 0]) {
+    c.strokeStyle = colour; c.filter = "none";
+    if (i === 1) c.strokeStyle = shade(colour, 0.57);
+    const [u, v] = leg(phases[i]), joint = step(hip, u, thigh), foot = step(joint, v, shin);
+    line(0.066, hip, joint, foot); line(0.045, foot, step(foot, v + 82, 0.06));
+    const s = arm * Math.sin(phases[i] + Math.PI) + lean * 0.5, mid = step(shoulder, s, 0.155);
+    line(0.046, shoulder, mid, step(mid, s + elbow, 0.145));
+    if (i === 1) { c.strokeStyle = colour; line(0.088, hip, neck); }
+  }
+  const [x, y] = step(neck, 180 - lean, 0.105);
+  c.fillStyle = colour; c.beginPath(); c.ellipse(x, y, 0.075, 0.08, 0, 0, 2 * Math.PI); c.fill();
+}
+const shade = (hex, k) => "rgb(" + [1, 3, 5].map(i => Math.round(parseInt(hex.slice(i, i + 2), 16) * k)).join(",") + ")";
+function drawTime() {
+  const [c, w, h] = fit($("time")), now = performance.now();
+  c.fillStyle = "#0d1725"; c.fillRect(0, 0, w, h);
+  c.font = "13px sans-serif"; c.textAlign = "center"; c.textBaseline = "middle";
+  marks.forEach(([start, a], i) => {
+    const end = i + 1 < marks.length ? marks[i + 1][0] : now;
+    if (a === null || end < now - SPAN_MS) return;
+    const x0 = Math.max(0, w * (1 - (now - start) / SPAN_MS)), x1 = w * (1 - (now - end) / SPAN_MS);
+    c.fillStyle = ACT[a][1]; c.fillRect(x0, 0, Math.max(2, x1 - x0 - 1), h);
+    if (x1 - x0 > 36) { c.fillStyle = "#0d1420"; c.fillText(ACT[a][0], (x0 + x1) / 2, h / 2); }
+  });
+}
+function frame(now) {
+  const rate = shown === null || paused ? 0 : MOTION[shown][6];
+  phase += Math.PI * rate * Math.min((now - lastFrame) / 1000, 0.2);
+  lastFrame = now;
+  drawFigure(); drawTime();
+  requestAnimationFrame(frame);
+}
+if (!navigator.bluetooth) showState("这个浏览器不能连接蓝牙", "iPhone 请用 Bluefy 打开本页，安卓请用 Chrome");
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
